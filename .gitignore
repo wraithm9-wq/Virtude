@@ -1,40 +1,1167 @@
-# Compiled Lua sources
-luac.out
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
 
-# luarocks build files
-*.src.rock
-*.zip
-*.tar.gz
+while not Players.LocalPlayer do
+	task.wait()
+end
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
 
-# Object files
-*.o
-*.os
-*.ko
-*.obj
-*.elf
+local TEAM_COLORS = {
+	["Scouting Legion"]   = Color3.fromRGB(0, 100, 255),
+	["Stationary Guard"]  = Color3.fromRGB(255, 50, 50),
+	["Stationary Guards"] = Color3.fromRGB(255, 50, 50),
+	["Military Police"]   = Color3.fromRGB(50, 200, 50),
+	["Civilian"]          = Color3.fromRGB(150, 150, 150),
+	["Civilians"]         = Color3.fromRGB(150, 150, 150),
+	["Trainee Corps"]     = Color3.fromRGB(255, 180, 0),
+	["Royal Government"]  = Color3.fromRGB(180, 0, 255),
+	["Administration"]    = Color3.fromRGB(255, 215, 0),
+	["Rogue"]             = Color3.fromRGB(0, 0, 0),
+}
 
-# Precompiled Headers
-*.gch
-*.pch
+local DEFAULT_COLOR = Color3.fromRGB(110, 110, 110)
 
-# Libraries
-*.lib
-*.a
-*.la
-*.lo
-*.def
-*.exp
+local SETTINGS = {
+	MaxDistance = 10000,
+	HighlightDistance = 1500,
+	MaxHighlights = 25,
+	WallCheckRate = 0.1,
+	UpdateRate = 0,
+	TextSize = 14,
+	Padding = 2,
+	FillTransparency = 0.15,
+	VisibleFillTransparency = 0.65,
+	OutlineTransparency = 0,
+	ForceHighlights = false,
+	AutoEnable = true,
+}
 
-# Shared objects (inc. Windows DLLs)
-*.dll
-*.so
-*.so.*
-*.dylib
+local AIM_SETTINGS = {
+	HeadKey = Enum.KeyCode.CapsLock,
+	TorsoKey = Enum.KeyCode.T,
+	FOV = 180,
+	MaxDistance = 10000,
+	Smoothness = 0.45,
+}
 
-# Executables
-*.exe
-*.out
-*.app
-*.i*86
-*.x86_64
-*.hex
+local function getCamera()
+	return Workspace.CurrentCamera
+end
+
+local function safeDisconnect(conn)
+	if typeof(conn) == "RBXScriptConnection" then conn:Disconnect() end
+end
+
+local function clearTable(t)
+	if type(t) == "table" then
+		for k in pairs(t) do t[k] = nil end
+	end
+end
+
+local HAS_DRAWING_API = false
+do
+	local ok, obj = pcall(function() return Drawing.new("Text") end)
+	if ok and obj then
+		HAS_DRAWING_API = true
+		pcall(function() obj:Remove() end)
+	end
+end
+
+local TeamDetector = {}
+
+local function matchKnownTeam(value)
+	if type(value) ~= "string" then return nil end
+	local lower = value:lower()
+	for knownName in pairs(TEAM_COLORS) do
+		if knownName:lower() == lower then return knownName end
+	end
+	for knownName in pairs(TEAM_COLORS) do
+		local knownLower = knownName:lower()
+		if lower == knownLower
+			or lower:find(knownLower .. " ", 1, true) == 1
+			or lower:find(" " .. knownLower, 1, true) == #lower - #knownLower
+			or knownLower:find(lower .. " ", 1, true) == 1
+			or knownLower:find(" " .. lower, 1, true) == #knownLower - #lower then
+			return knownName
+		end
+	end
+	return nil
+end
+
+function TeamDetector.viaBranchAttribute(char)
+	if not char then return nil end
+	local dataObj = char:FindFirstChild("Data")
+	if dataObj then return matchKnownTeam(dataObj:GetAttribute("Branch")) end
+	return nil
+end
+
+function TeamDetector.viaCharacterAttributes(char)
+	if not char then return nil end
+	for _, attrName in ipairs({"Team", "Faction", "Branch", "Group", "Unit", "Division"}) do
+		local matched = matchKnownTeam(char:GetAttribute(attrName))
+		if matched then return matched end
+	end
+	return nil
+end
+
+function TeamDetector.viaCharacterValues(char)
+	if not char then return nil end
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("StringValue") or child:IsA("IntValue") then
+			local name = child.Name:lower()
+			if name:find("team", 1, true) or name:find("faction", 1, true) or name:find("branch", 1, true) or name:find("group", 1, true) then
+				local matched = matchKnownTeam(child.Value)
+				if matched then return matched end
+			end
+		end
+	end
+	return nil
+end
+
+function TeamDetector.viaTeamsService(player)
+	if player and player.Team and player.Team.Name then return matchKnownTeam(player.Team.Name) end
+	return nil
+end
+
+function TeamDetector.viaPlayerAttributes(player)
+	if not player then return nil end
+	for _, attrName in ipairs({"Team", "Faction", "Branch", "Group", "Unit", "Division"}) do
+		local matched = matchKnownTeam(player:GetAttribute(attrName))
+		if matched then return matched end
+	end
+	return nil
+end
+
+function TeamDetector.viaLeaderstats(player)
+	if not player then return nil end
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		for _, child in ipairs(ls:GetChildren()) do
+			local name = child.Name:lower()
+			if name:find("team", 1, true) or name:find("faction", 1, true) or name:find("branch", 1, true) then
+				local matched = matchKnownTeam(child.Value)
+				if matched then return matched end
+			end
+		end
+	end
+	return nil
+end
+
+function TeamDetector.viaReplicatedStorage(player)
+	if not player then return nil end
+	local configs = {"EconomyConfig", "TeamConfig", "FactionConfig", "BranchConfig", "GameConfig", "Settings"}
+	for _, configName in ipairs(configs) do
+		local config = ReplicatedStorage:FindFirstChild(configName)
+		if config then
+			if config:IsA("ModuleScript") then
+				local success, data = pcall(require, config)
+				if success and type(data) == "table" then
+					if data.GetPlayerData then
+						local s2, pdata = pcall(data.GetPlayerData, data, player)
+						if s2 and pdata then
+							local matched = matchKnownTeam(pdata.Team)
+							if matched then return matched end
+						end
+					end
+					if data.GetPlayerBranch then
+						local s2, branch = pcall(data.GetPlayerBranch, data, player)
+						if s2 then
+							local matched = matchKnownTeam(branch)
+							if matched then return matched end
+						end
+					end
+				end
+			elseif config:IsA("Folder") or config:IsA("Configuration") then
+				for _, child in ipairs(config:GetDescendants()) do
+					if (child:IsA("StringValue") or child:IsA("IntValue")) and child.Name == player.Name then
+						local matched = matchKnownTeam(child.Value)
+						if matched then return matched end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function TeamDetector.getTeamColorForChar(char, player)
+	local teamName = TeamDetector.viaBranchAttribute(char)
+		or TeamDetector.viaCharacterAttributes(char)
+		or TeamDetector.viaCharacterValues(char)
+		or TeamDetector.viaTeamsService(player)
+		or TeamDetector.viaPlayerAttributes(player)
+		or TeamDetector.viaLeaderstats(player)
+		or TeamDetector.viaReplicatedStorage(player)
+
+	if teamName and TEAM_COLORS[teamName] then
+		return TEAM_COLORS[teamName]
+	end
+	if player and player.Team and player.Team.TeamColor then
+		return player.Team.TeamColor.Color
+	end
+	return DEFAULT_COLOR
+end
+
+local function studsToMeters(studs)
+	return math.floor(studs * 0.28 + 0.5)
+end
+
+local function cacheCharacterParts(char, elements)
+	if not char or not char.Parent then
+		elements._head = nil
+		elements._hrp = nil
+		elements._humanoid = nil
+		return false
+	end
+	if not elements._head or elements._head.Parent ~= char then
+		elements._head = char:FindFirstChild("Head")
+	end
+	if not elements._hrp or elements._hrp.Parent ~= char then
+		elements._hrp = char:FindFirstChild("HumanoidRootPart")
+	end
+	if not elements._humanoid or elements._humanoid.Parent ~= char then
+		elements._humanoid = char:FindFirstChildOfClass("Humanoid")
+	end
+	return true
+end
+
+local espFolder
+local espElements = {}
+
+local function getValidParent()
+	local ok, coreGui = pcall(function() return game:GetService("CoreGui") end)
+	if ok and coreGui then
+		local test = Instance.new("Folder")
+		test.Name = "_virtude_test"
+		local success = pcall(function() test.Parent = coreGui end)
+		if success and test.Parent == coreGui then
+			test:Destroy()
+			return coreGui
+		end
+		pcall(function() test:Destroy() end)
+	end
+	if PlayerGui and PlayerGui.Parent then
+		return PlayerGui
+	end
+	return Workspace.CurrentCamera or Workspace
+end
+
+local function getESPFolder()
+	if not espFolder or not espFolder.Parent then
+		espFolder = Instance.new("Folder")
+		espFolder.Name = HttpService:GenerateGUID(false)
+		espFolder.Parent = getValidParent()
+	end
+	return espFolder
+end
+
+task.spawn(function()
+	while task.wait(1) do
+		pcall(function()
+			if type(espElements) ~= "table" then
+				espElements = {}
+				return
+			end
+			if not espFolder or not espFolder.Parent then
+				espFolder = nil
+				local folder = getESPFolder()
+				for _, elements in pairs(espElements) do
+					if elements and elements.highlight then
+						local hl = elements.highlight
+						if hl.Parent and hl.Parent ~= folder then
+							pcall(function() hl.Parent = folder end)
+						elseif not hl.Parent then
+							elements.highlight = nil
+						end
+					end
+				end
+			end
+		end)
+	end
+end)
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local function raycastSolid(origin, targetPos, myChar, theirChar, folder)
+	if not origin or not targetPos or not theirChar or not folder then
+		return false
+	end
+
+	local filter = { folder, theirChar }
+	if myChar then table.insert(filter, myChar) end
+	rayParams.FilterDescendantsInstances = filter
+
+	local currentOrigin = origin
+	for _ = 1, 4 do
+		local dir = targetPos - currentOrigin
+		if dir.Magnitude < 0.5 then return false end
+		local result = Workspace:Raycast(currentOrigin, dir, rayParams)
+		if not result then return false end
+		local hit = result.Instance
+		if hit and hit.Transparency < 0.85 and not hit:IsDescendantOf(theirChar) then
+			return true
+		end
+		currentOrigin = result.Position + dir.Unit * 0.1
+	end
+	return false
+end
+
+local function isBehindWall(camPos, head, hrp, myChar, theirChar)
+	if not camPos or not theirChar then return false end
+	local folder = getESPFolder()
+	if not folder then return false end
+	if head and not raycastSolid(camPos, head.Position, myChar, theirChar, folder) then return false end
+	if hrp and not raycastSolid(camPos, hrp.Position, myChar, theirChar, folder) then return false end
+	return true
+end
+
+local function ensureHighlight(char, elements)
+	if not char or not char.Parent then return end
+
+	local color = elements.teamColor or DEFAULT_COLOR
+	local hl = elements.highlight
+
+	if hl and hl.Parent then
+		if hl.Adornee ~= char then hl.Adornee = char end
+		hl.FillColor = color
+		hl.OutlineColor = elements._occluded and Color3.new(1, 1, 1) or color
+		hl.FillTransparency = elements._occluded and SETTINGS.FillTransparency or SETTINGS.VisibleFillTransparency
+		hl.OutlineTransparency = SETTINGS.OutlineTransparency
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.Enabled = true
+		return
+	end
+
+	if hl then pcall(function() hl:Destroy() end) end
+
+	hl = Instance.new("Highlight")
+	hl.Name = "VirtudeFill_" .. char.Name
+	hl.Adornee = char
+	hl.FillColor = color
+	hl.FillTransparency = elements._occluded and SETTINGS.FillTransparency or SETTINGS.VisibleFillTransparency
+	hl.OutlineColor = elements._occluded and Color3.new(1, 1, 1) or color
+	hl.OutlineTransparency = SETTINGS.OutlineTransparency
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Enabled = true
+	hl.Parent = getESPFolder()
+	elements.highlight = hl
+end
+
+local function updateHighlightOcclusion(char, elements, camPos, myChar, head, hrp, now)
+	local hl = elements.highlight
+	if not hl or not hl.Parent or hl.Adornee ~= char then
+		ensureHighlight(char, elements)
+		hl = elements.highlight
+	end
+	if not hl then return end
+
+	if not hl.Enabled then hl.Enabled = true end
+
+	if (now - elements._lastWallCheck) >= SETTINGS.WallCheckRate then
+		elements._lastWallCheck = now
+		if char.Parent and (head or hrp) then
+			local occluded = isBehindWall(camPos, head, hrp, myChar, char)
+			if occluded ~= elements._occluded then
+				elements._occluded = occluded
+				local color = elements.teamColor or DEFAULT_COLOR
+				hl.FillTransparency = occluded and SETTINGS.FillTransparency or SETTINGS.VisibleFillTransparency
+				hl.OutlineColor = occluded and Color3.new(1, 1, 1) or color
+			end
+		end
+	end
+end
+
+local function setHighlightEnabled(elements, enabled)
+	if elements.highlight and elements.highlight.Enabled ~= enabled then
+		elements.highlight.Enabled = enabled
+	end
+end
+
+local RenderBackend = {}
+
+local NAME_OFFSET = Vector2.new(0, SETTINGS.TextSize + SETTINGS.Padding)
+local BOX_OFFSET = Vector2.new(SETTINGS.TextSize + 10, SETTINGS.TextSize / 2 + SETTINGS.Padding)
+local HEALTH_OFFSET = Vector2.new(0, SETTINGS.TextSize + SETTINGS.Padding)
+local DIST_OFFSET = Vector2.new(0, SETTINGS.TextSize * 2 + SETTINGS.Padding * 2)
+
+local function setDrawingVisible(elements, visible)
+	if elements._visible == visible then return end
+	elements._visible = visible
+	if elements.nameText then elements.nameText.Visible = visible end
+	if elements.healthText then elements.healthText.Visible = visible end
+	if elements.distanceText then elements.distanceText.Visible = visible end
+	if elements.teamBox then elements.teamBox.Visible = visible end
+end
+
+function RenderBackend.createDrawingAPI(char, player)
+	local elements = {}
+	local color = TeamDetector.getTeamColorForChar(char, player)
+	local displayName = (player and player.Name) or char.Name
+
+	elements.type = "DrawingAPI"
+	elements.char = char
+	elements.player = player
+	elements.displayName = displayName
+	elements.teamColor = color
+	elements._visible = false
+	elements._lastHealth = -1
+	elements._lastMaxHealth = -1
+	elements._lastDist = -2
+	elements._lastWallCheck = os.clock() - (math.random() * SETTINGS.WallCheckRate)
+	elements._occluded = false
+
+	elements.nameText = Drawing.new("Text")
+	elements.nameText.Text = displayName
+	elements.nameText.Size = SETTINGS.TextSize
+	elements.nameText.Color = color
+	elements.nameText.Outline = true
+	elements.nameText.OutlineColor = Color3.new(0, 0, 0)
+	elements.nameText.Center = true
+	elements.nameText.Visible = false
+	elements.nameText.Font = 2
+
+	elements.healthText = Drawing.new("Text")
+	elements.healthText.Text = "100/100"
+	elements.healthText.Size = SETTINGS.TextSize - 1
+	elements.healthText.Color = Color3.fromRGB(0, 255, 0)
+	elements.healthText.Outline = true
+	elements.healthText.OutlineColor = Color3.new(0, 0, 0)
+	elements.healthText.Center = true
+	elements.healthText.Visible = false
+	elements.healthText.Font = 2
+
+	elements.distanceText = Drawing.new("Text")
+	elements.distanceText.Text = "0m"
+	elements.distanceText.Size = SETTINGS.TextSize - 1
+	elements.distanceText.Color = Color3.fromRGB(200, 200, 200)
+	elements.distanceText.Outline = true
+	elements.distanceText.OutlineColor = Color3.new(0, 0, 0)
+	elements.distanceText.Center = true
+	elements.distanceText.Visible = false
+	elements.distanceText.Font = 2
+
+	elements.teamBox = Drawing.new("Square")
+	elements.teamBox.Size = Vector2.new(8, 8)
+	elements.teamBox.Color = color
+	elements.teamBox.Filled = true
+	elements.teamBox.Thickness = 0
+	elements.teamBox.Visible = false
+
+	cacheCharacterParts(char, elements)
+	return elements
+end
+
+function RenderBackend.destroyDrawingAPI(elements)
+	if elements.highlight then
+		pcall(function() elements.highlight:Destroy() end)
+		elements.highlight = nil
+	end
+	for _, key in ipairs({"nameText", "healthText", "distanceText", "teamBox"}) do
+		local obj = elements[key]
+		if obj ~= nil then
+			pcall(function() obj.Visible = false end)
+			pcall(function() if obj.Remove then obj:Remove() end end)
+			elements[key] = nil
+		end
+	end
+end
+
+function RenderBackend.updateDrawingAPI(char, elements, cam, camPos, myChar, myHRPPos, now, highlightState)
+	if not cacheCharacterParts(char, elements) then
+		setHighlightEnabled(elements, false)
+		return false
+	end
+
+	local humanoid = elements._humanoid
+	if not humanoid or humanoid.Health <= 0 then
+		setHighlightEnabled(elements, false)
+		return false
+	end
+
+	local head = elements._head
+	local hrp = elements._hrp
+	if not head or not hrp then
+		setHighlightEnabled(elements, false)
+		return false
+	end
+
+	local dist = myHRPPos and (myHRPPos - hrp.Position).Magnitude or nil
+	if dist and SETTINGS.MaxDistance > 0 and dist > SETTINGS.MaxDistance then
+		setHighlightEnabled(elements, false)
+		setDrawingVisible(elements, false)
+		return true
+	end
+
+	local headPos, onScreen = cam:WorldToScreenPoint(head.Position)
+	local screenPos
+	if onScreen then
+		screenPos = Vector2.new(headPos.X, headPos.Y)
+	else
+		local hrpPos, hrpOnScreen = cam:WorldToScreenPoint(hrp.Position)
+		if not hrpOnScreen then
+			setHighlightEnabled(elements, false)
+			setDrawingVisible(elements, false)
+			return true
+		end
+		screenPos = Vector2.new(hrpPos.X, hrpPos.Y)
+	end
+
+	if (not dist or dist <= SETTINGS.HighlightDistance) and highlightState.count < SETTINGS.MaxHighlights then
+		highlightState.count += 1
+		updateHighlightOcclusion(char, elements, camPos, myChar, head, hrp, now)
+	else
+		setHighlightEnabled(elements, false)
+	end
+
+	local namePos = screenPos - NAME_OFFSET
+	elements.nameText.Position = namePos
+	elements.teamBox.Position = namePos - BOX_OFFSET
+	elements.healthText.Position = screenPos + HEALTH_OFFSET
+	elements.distanceText.Position = screenPos + DIST_OFFSET
+
+	local currentHealth = math.floor(humanoid.Health)
+	local maxHealth = math.floor(humanoid.MaxHealth)
+	if currentHealth ~= elements._lastHealth or maxHealth ~= elements._lastMaxHealth then
+		elements._lastHealth = currentHealth
+		elements._lastMaxHealth = maxHealth
+		local healthPercent = maxHealth > 0 and math.clamp(humanoid.Health / maxHealth, 0, 1) or 0
+		elements.healthText.Text = string.format("%d/%d", currentHealth, maxHealth)
+		elements.healthText.Color = Color3.fromRGB(math.floor(255 * (1 - healthPercent)), math.floor(255 * healthPercent), 0)
+	end
+
+	local distMeters = dist and studsToMeters(dist) or -1
+	if distMeters ~= elements._lastDist then
+		elements._lastDist = distMeters
+		elements.distanceText.Text = distMeters >= 0 and (distMeters .. "m") or "?m"
+	end
+
+	setDrawingVisible(elements, true)
+	return true
+end
+
+local function buildInfoGui(char, displayName, color)
+	if not char or not char.Parent then return nil end
+	local adornee = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+	if not adornee then return nil end
+	if not PlayerGui or not PlayerGui.Parent then return nil end
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "VirtudeInfo"
+	billboard.Adornee = adornee
+	billboard.Size = UDim2.new(0, 220, 0, 140)
+	billboard.StudsOffset = Vector3.new(0, 5, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = SETTINGS.MaxDistance
+	billboard.Enabled = true
+	billboard.Parent = PlayerGui
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Container"
+	frame.Size = UDim2.new(1, 0, 1, 0)
+	frame.BackgroundTransparency = 1
+	frame.Parent = billboard
+
+	local teamBox = Instance.new("Frame")
+	teamBox.Name = "TeamBox"
+	teamBox.Size = UDim2.new(0, 14, 0, 14)
+	teamBox.Position = UDim2.new(0.5, -7, 0, -22)
+	teamBox.BackgroundColor3 = color
+	teamBox.BorderSizePixel = 0
+	teamBox.Parent = frame
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Name = "NameLabel"
+	nameLabel.Size = UDim2.new(1, 0, 0, 22)
+	nameLabel.Position = UDim2.new(0, 0, 0, -8)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = displayName
+	nameLabel.TextColor3 = color
+	nameLabel.TextStrokeTransparency = 0
+	nameLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+	nameLabel.TextSize = SETTINGS.TextSize
+	nameLabel.Font = Enum.Font.GothamBold
+	nameLabel.TextScaled = false
+	nameLabel.Parent = frame
+
+	local healthLabel = Instance.new("TextLabel")
+	healthLabel.Name = "HealthLabel"
+	healthLabel.Size = UDim2.new(1, 0, 0, 18)
+	healthLabel.Position = UDim2.new(0, 0, 0, 18)
+	healthLabel.BackgroundTransparency = 1
+	healthLabel.Text = "100/100"
+	healthLabel.TextColor3 = Color3.fromRGB(0, 255, 0)
+	healthLabel.TextStrokeTransparency = 0
+	healthLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+	healthLabel.TextSize = SETTINGS.TextSize - 1
+	healthLabel.Font = Enum.Font.Gotham
+	healthLabel.TextScaled = false
+	healthLabel.Parent = frame
+
+	local distLabel = Instance.new("TextLabel")
+	distLabel.Name = "DistLabel"
+	distLabel.Size = UDim2.new(1, 0, 0, 18)
+	distLabel.Position = UDim2.new(0, 0, 0, 38)
+	distLabel.BackgroundTransparency = 1
+	distLabel.Text = "0m"
+	distLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+	distLabel.TextStrokeTransparency = 0
+	distLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+	distLabel.TextSize = SETTINGS.TextSize - 1
+	distLabel.Font = Enum.Font.Gotham
+	distLabel.TextScaled = false
+	distLabel.Parent = frame
+
+	return {
+		billboard = billboard,
+		teamBox = teamBox,
+		nameLabel = nameLabel,
+		healthLabel = healthLabel,
+		distLabel = distLabel,
+	}
+end
+
+function RenderBackend.createHighlights(char, player)
+	local teamColor = TeamDetector.getTeamColorForChar(char, player)
+	local displayName = (player and player.Name) or char.Name
+	local elements = {
+		type = "Highlights",
+		char = char,
+		player = player,
+		displayName = displayName,
+		teamColor = teamColor,
+		_lastHealth = -1,
+		_lastMaxHealth = -1,
+		_lastDist = -2,
+		_lastWallCheck = os.clock() - (math.random() * SETTINGS.WallCheckRate),
+		_occluded = false,
+	}
+	local gui = buildInfoGui(char, displayName, teamColor)
+	if gui then
+		elements.billboard = gui.billboard
+		elements.teamBox = gui.teamBox
+		elements.nameLabel = gui.nameLabel
+		elements.healthLabel = gui.healthLabel
+		elements.distLabel = gui.distLabel
+	end
+	cacheCharacterParts(char, elements)
+	return elements
+end
+
+function RenderBackend.destroyHighlights(elements)
+	if elements.highlight then pcall(function() elements.highlight:Destroy() end) end
+	if elements.billboard then pcall(function() elements.billboard:Destroy() end) end
+	elements.highlight = nil
+	elements.billboard = nil
+end
+
+function RenderBackend.updateHighlights(char, elements, cam, camPos, myChar, myHRPPos, now, highlightState)
+	if not cacheCharacterParts(char, elements) then
+		setHighlightEnabled(elements, false)
+		return false
+	end
+
+	local humanoid = elements._humanoid
+	if not humanoid or humanoid.Health <= 0 then
+		setHighlightEnabled(elements, false)
+		if elements.billboard then elements.billboard.Enabled = false end
+		return true
+	end
+
+	local hrp = elements._hrp
+	local head = elements._head
+	local targetPart = head or hrp
+	local dist = (myHRPPos and hrp) and (myHRPPos - hrp.Position).Magnitude or nil
+	if targetPart and (not dist or dist <= SETTINGS.HighlightDistance) and highlightState.count < SETTINGS.MaxHighlights then
+		local _, onScreen = cam:WorldToScreenPoint(targetPart.Position)
+		if onScreen then
+			highlightState.count += 1
+			updateHighlightOcclusion(char, elements, camPos, myChar, head, hrp, now)
+		else
+			setHighlightEnabled(elements, false)
+		end
+	else
+		setHighlightEnabled(elements, false)
+	end
+
+	if not elements.billboard or not elements.billboard.Parent then
+		if PlayerGui and PlayerGui.Parent then
+			local gui = buildInfoGui(char, elements.displayName, elements.teamColor)
+			if gui then
+				elements.billboard = gui.billboard
+				elements.teamBox = gui.teamBox
+				elements.nameLabel = gui.nameLabel
+				elements.healthLabel = gui.healthLabel
+				elements.distLabel = gui.distLabel
+			end
+		end
+	end
+
+	if elements.billboard then
+		if targetPart and elements.billboard.Adornee ~= targetPart then
+			elements.billboard.Adornee = targetPart
+		end
+		if not elements.billboard.Enabled then
+			elements.billboard.Enabled = true
+		end
+	end
+
+	local currentHealth = math.floor(humanoid.Health)
+	local maxHealth = math.floor(humanoid.MaxHealth)
+	if currentHealth ~= elements._lastHealth or maxHealth ~= elements._lastMaxHealth then
+		elements._lastHealth = currentHealth
+		elements._lastMaxHealth = maxHealth
+		local healthPercent = maxHealth > 0 and math.clamp(humanoid.Health / maxHealth, 0, 1) or 0
+		if elements.healthLabel then
+			elements.healthLabel.Text = string.format("%d/%d", currentHealth, maxHealth)
+			elements.healthLabel.TextColor3 = Color3.fromRGB(math.floor(255 * (1 - healthPercent)), math.floor(255 * healthPercent), 0)
+		end
+	end
+
+	local distMeters = dist and studsToMeters(dist) or -1
+	if distMeters ~= elements._lastDist then
+		elements._lastDist = distMeters
+		if elements.distLabel then
+			elements.distLabel.Text = distMeters >= 0 and (distMeters .. "m") or "?m"
+		end
+	end
+
+	return true
+end
+
+local WallhackESP = {}
+do
+	local ENABLED = false
+	local charAttrConns = {}
+	local connections = {}
+	local lastUpdate = 0
+
+	local USE_DRAWING = HAS_DRAWING_API and not SETTINGS.ForceHighlights
+
+	local function isLocalChar(char)
+		if not char then return true end
+		if char == LocalPlayer.Character then return true end
+		if char.Name == LocalPlayer.Name then return true end
+		return false
+	end
+
+	local function refreshColor(char)
+		local elements = espElements[char]
+		if not elements then return end
+		local player = elements.player or Players:GetPlayerFromCharacter(char)
+		elements.player = player
+		local color = TeamDetector.getTeamColorForChar(char, player)
+		elements.teamColor = color
+		if elements.highlight then
+			elements.highlight.FillColor = color
+			elements.highlight.OutlineColor = elements._occluded and Color3.new(1, 1, 1) or color
+		end
+		if elements.type == "DrawingAPI" then
+			if elements.teamBox then elements.teamBox.Color = color end
+			if elements.nameText then elements.nameText.Color = color end
+		else
+			if elements.teamBox then elements.teamBox.BackgroundColor3 = color end
+			if elements.nameLabel then elements.nameLabel.TextColor3 = color end
+		end
+	end
+
+	local function destroyESP(char)
+		local elements = espElements[char]
+		if elements then
+			if elements.type == "DrawingAPI" then
+				RenderBackend.destroyDrawingAPI(elements)
+			else
+				RenderBackend.destroyHighlights(elements)
+			end
+			espElements[char] = nil
+		end
+		if charAttrConns[char] then
+			for _, c in ipairs(charAttrConns[char]) do safeDisconnect(c) end
+			charAttrConns[char] = nil
+		end
+	end
+
+	local function createESP(char)
+		if not ENABLED then return end
+		if not char or not char:IsA("Model") or not char.Parent then return end
+		if isLocalChar(char) then return end
+		if espElements[char] then return end
+
+		if not char:FindFirstChildOfClass("Humanoid") and not char:FindFirstChild("HumanoidRootPart") then
+			return
+		end
+
+		local player = Players:GetPlayerFromCharacter(char)
+
+		if USE_DRAWING then
+			espElements[char] = RenderBackend.createDrawingAPI(char, player)
+		else
+			espElements[char] = RenderBackend.createHighlights(char, player)
+		end
+
+		local conns = {}
+		table.insert(conns, char.AttributeChanged:Connect(function() refreshColor(char) end))
+		local dataObj = char:FindFirstChild("Data")
+		if dataObj then
+			table.insert(conns, dataObj:GetAttributeChangedSignal("Branch"):Connect(function() refreshColor(char) end))
+		else
+			table.insert(conns, char.ChildAdded:Connect(function(child)
+				if child.Name == "Data" then
+					table.insert(conns, child:GetAttributeChangedSignal("Branch"):Connect(function() refreshColor(char) end))
+					refreshColor(char)
+				end
+			end))
+		end
+		local humanoid = char:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			table.insert(conns, humanoid.Died:Connect(function()
+				destroyESP(char)
+			end))
+		end
+		charAttrConns[char] = conns
+	end
+
+	local function tryTrackCharacter(char)
+		if not ENABLED or not char or not char:IsA("Model") or isLocalChar(char) then return end
+		if char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("HumanoidRootPart") then
+			createESP(char)
+		else
+			task.spawn(function()
+				local waited = 0
+				while ENABLED and char.Parent and waited < 3 do
+					if char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("HumanoidRootPart") then
+						createESP(char)
+						break
+					end
+					waited += task.wait(0.1)
+				end
+			end)
+		end
+	end
+
+	local highlightState = { count = 0 }
+
+	local function updateAllESP()
+		if not ENABLED then return end
+		local cam = getCamera()
+		if not cam then return end
+		local camPos = cam.CFrame.Position
+		local myChar = LocalPlayer.Character
+		local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+		local myHRPPos = myHRP and myHRP.Position or nil
+		local now = os.clock()
+		highlightState.count = 0
+
+		if type(espElements) ~= "table" then
+			espElements = {}
+			return
+		end
+
+		local chars = {}
+		for c in pairs(espElements) do
+			table.insert(chars, c)
+		end
+
+		for _, char in ipairs(chars) do
+			local elements = espElements[char]
+			if elements then
+				if not char or not char.Parent then
+					destroyESP(char)
+				else
+					local success, ok = pcall(function()
+						if elements.type == "DrawingAPI" then
+							return RenderBackend.updateDrawingAPI(char, elements, cam, camPos, myChar, myHRPPos, now, highlightState)
+						else
+							return RenderBackend.updateHighlights(char, elements, cam, camPos, myChar, myHRPPos, now, highlightState)
+						end
+					end)
+					if not success or not ok then
+						if elements.type == "DrawingAPI" then
+							setDrawingVisible(elements, false)
+						else
+							if elements.billboard then elements.billboard.Enabled = false end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	function WallhackESP.Enable()
+		if ENABLED then return end
+		ENABLED = true
+
+		local charsFolder = Workspace:FindFirstChild("Characters")
+		if charsFolder then
+			for _, char in ipairs(charsFolder:GetChildren()) do
+				tryTrackCharacter(char)
+			end
+			connections.charAdded = charsFolder.ChildAdded:Connect(tryTrackCharacter)
+			connections.charRemoved = charsFolder.ChildRemoved:Connect(destroyESP)
+		end
+
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and p.Character then
+				tryTrackCharacter(p.Character)
+			end
+		end
+		connections.playerAdded = Players.PlayerAdded:Connect(function(p)
+			if p == LocalPlayer then return end
+			p.CharacterAdded:Connect(function(char)
+				if ENABLED then tryTrackCharacter(char) end
+			end)
+		end)
+
+		connections.renderLoop = RunService.RenderStepped:Connect(function(dt)
+			if SETTINGS.UpdateRate <= 0 then
+				updateAllESP()
+				return
+			end
+			lastUpdate += dt
+			if lastUpdate >= SETTINGS.UpdateRate then
+				lastUpdate = 0
+				updateAllESP()
+			end
+		end)
+	end
+
+	function WallhackESP.Disable()
+		if not ENABLED then return end
+		ENABLED = false
+
+		if type(espElements) == "table" then
+			local chars = {}
+			for c in pairs(espElements) do
+				table.insert(chars, c)
+			end
+			for _, char in ipairs(chars) do
+				destroyESP(char)
+			end
+			clearTable(espElements)
+		end
+
+		for _, conn in pairs(connections) do safeDisconnect(conn) end
+		clearTable(connections)
+	end
+
+	function WallhackESP.Toggle()
+		if ENABLED then WallhackESP.Disable() else WallhackESP.Enable() end
+	end
+
+	function WallhackESP.IsEnabled() return ENABLED end
+
+	function WallhackESP.GetTrackedCount()
+		if type(espElements) ~= "table" then return 0 end
+		local c = 0
+		for _ in pairs(espElements) do c += 1 end
+		return c
+	end
+
+	function WallhackESP.RefreshTeams()
+		if type(espElements) ~= "table" then return end
+		for char in pairs(espElements) do refreshColor(char) end
+	end
+end
+
+local aimEnabled = false
+local aimMode = "Head"
+local lockedChar = nil
+local aimConn = nil
+
+local function isCharacterInvisible(char)
+	if not char then return true end
+	if char:GetAttribute("Invisible") == true
+		or char:GetAttribute("Invis") == true
+		or char:GetAttribute("Cloaked") == true then
+		return true
+	end
+
+	local head = char:FindFirstChild("Head")
+	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+	if head and torso then
+		return head.Transparency >= 0.9 and torso.Transparency >= 0.9
+	elseif head then
+		return head.Transparency >= 0.9
+	elseif torso then
+		return torso.Transparency >= 0.9
+	end
+	return false
+end
+
+local function getAimPart(char, mode)
+	if not char then return nil end
+	if mode == "Torso" then
+		return char:FindFirstChild("UpperTorso")
+			or char:FindFirstChild("Torso")
+			or char:FindFirstChild("HumanoidRootPart")
+	end
+	return char:FindFirstChild("Head")
+end
+
+local function getAimCandidates()
+	local list = {}
+	local seen = {}
+	local myChar = LocalPlayer.Character
+
+	local charsFolder = Workspace:FindFirstChild("Characters")
+	if charsFolder then
+		for _, char in ipairs(charsFolder:GetChildren()) do
+			if char:IsA("Model") and char ~= myChar and char.Name ~= LocalPlayer.Name and not seen[char] then
+				seen[char] = true
+				table.insert(list, char)
+			end
+		end
+	end
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer and p.Character and not seen[p.Character] then
+			seen[p.Character] = true
+			table.insert(list, p.Character)
+		end
+	end
+
+	return list
+end
+
+local function getClosestTargetToMouse(mode)
+	local cam = getCamera()
+	if not cam then return nil end
+
+	local camPos = cam.CFrame.Position
+	local myChar = LocalPlayer.Character
+	local mousePos = UserInputService:GetMouseLocation()
+	local bestVisibleChar, bestVisibleDist = nil, AIM_SETTINGS.FOV
+	local bestAnyChar, bestAnyDist = nil, AIM_SETTINGS.FOV
+
+	for _, char in ipairs(getAimCandidates()) do
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local part = getAimPart(char, mode)
+		if hum and hum.Health > 0 and part and not isCharacterInvisible(char) then
+			local worldDist = (camPos - part.Position).Magnitude
+			if worldDist <= AIM_SETTINGS.MaxDistance then
+				local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+				if onScreen and screenPos.Z > 0 then
+					local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+					if mouseDist < AIM_SETTINGS.FOV then
+						local occluded = isBehindWall(camPos, part, nil, myChar, char)
+						if not occluded and mouseDist < bestVisibleDist then
+							bestVisibleDist = mouseDist
+							bestVisibleChar = char
+						elseif mouseDist < bestAnyDist then
+							bestAnyDist = mouseDist
+							bestAnyChar = char
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestVisibleChar or bestAnyChar
+end
+
+local function stopAimbot()
+	aimEnabled = false
+	lockedChar = nil
+	if aimConn then
+		aimConn:Disconnect()
+		aimConn = nil
+	end
+end
+
+local function startAimbot(mode)
+	stopAimbot()
+	if type(mousemoverel) ~= "function" then
+		return
+	end
+
+	aimMode = mode
+	lockedChar = getClosestTargetToMouse(mode)
+	if not lockedChar then
+		return
+	end
+
+	aimEnabled = true
+	aimConn = RunService.RenderStepped:Connect(function()
+		pcall(function()
+			if not aimEnabled or not lockedChar or not lockedChar.Parent then
+				stopAimbot()
+				return
+			end
+
+			if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+				or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+				return
+			end
+
+			local hum = lockedChar:FindFirstChildOfClass("Humanoid")
+			local targetPart = getAimPart(lockedChar, aimMode)
+			local cam = getCamera()
+			if not hum or hum.Health <= 0 or not targetPart or not cam or isCharacterInvisible(lockedChar) then
+				stopAimbot()
+				return
+			end
+
+			local screenPos, onScreen = cam:WorldToViewportPoint(targetPart.Position)
+			if onScreen and screenPos.Z > 0 then
+				local mousePos = UserInputService:GetMouseLocation()
+				local dx = screenPos.X - mousePos.X
+				local dy = screenPos.Y - mousePos.Y
+				if math.abs(dx) > 1 or math.abs(dy) > 1 then
+					local step = math.clamp(AIM_SETTINGS.Smoothness, 0.05, 1)
+					dx = math.clamp(dx * step, -120, 120)
+					dy = math.clamp(dy * step, -120, 120)
+					mousemoverel(dx, dy)
+				end
+			end
+		end)
+	end)
+end
+
+local function toggleAimbot(mode)
+	if aimEnabled then
+		if aimMode == mode then
+			stopAimbot()
+		else
+			aimMode = mode
+		end
+	else
+		startAimbot(mode)
+	end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if UserInputService:GetFocusedTextBox() then return end
+	if input.KeyCode == Enum.KeyCode.Insert then
+		if not gameProcessed then
+			WallhackESP.Toggle()
+		end
+	elseif input.KeyCode == AIM_SETTINGS.HeadKey then
+		toggleAimbot("Head")
+	elseif input.KeyCode == AIM_SETTINGS.TorsoKey then
+		toggleAimbot("Torso")
+	end
+end)
+
+pcall(function()
+	getgenv().Virtude = getgenv().Virtude or {}
+	getgenv().Virtude.WallhackESP = {
+		Enable = WallhackESP.Enable,
+		Disable = WallhackESP.Disable,
+		Toggle = WallhackESP.Toggle,
+		IsEnabled = WallhackESP.IsEnabled,
+		GetTrackedCount = WallhackESP.GetTrackedCount,
+		RefreshTeams = WallhackESP.RefreshTeams,
+	}
+end)
+
+task.wait(1)
+if SETTINGS.AutoEnable then
+	WallhackESP.Enable()
+end
